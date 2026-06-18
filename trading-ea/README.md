@@ -27,7 +27,7 @@ MQL5/
 4. Open MetaEditor, open `Scalping_PropFirm.mq5`, hit **Compile (F7)**.
 5. In MT5, refresh the Navigator. Drag the EA onto a chart.
 
-## Strategy
+## Strategy (the technical version)
 
 - Identify pivot highs and pivot lows on the trading timeframe. A pivot
   high is a candle whose high is the maximum over `BarsN` candles on each
@@ -45,6 +45,161 @@ The strategy bets that once a pivot is broken, price will move at least
 the trigger distance in the breakout direction. The aggressive trail
 converts most non-failures into small wins; the rare failure costs the
 full initial SL.
+
+## Strategy (explain-it-like-I'm-five)
+
+Imagine you're standing at the edge of a fence. The fence is the highest
+point price has reached in the last few hours (that's the "pivot high").
+You watch the kids on the playground. Most of the time when a kid runs
+up to the fence, they bounce back. But occasionally one *jumps over* the
+fence, and once they jump, they usually keep running in that direction
+for a while.
+
+The EA is doing this:
+
+1. **Find the fence.** It scans back through the candles and finds the
+   most recent local peak — a candle that's higher than the 100 candles
+   on either side. That's where it parks a buy order, like setting a
+   trip-wire. It does the same on the floor for the bottom fence and a
+   sell order.
+
+2. **Wait for the jump.** The order doesn't trigger unless price actually
+   touches the fence. If price just hovers below all day, nothing
+   happens. The order also expires after 100 bars if untouched.
+
+3. **The jump happened — now run with the kid.** As soon as price touches
+   the fence going up, the buy fills. The EA assumes: *if this person
+   was willing to break through the highest point in hours, there's
+   momentum behind them — they'll probably keep moving up a bit.*
+
+4. **Lock in profit, fast.** As soon as price moves just 1.5 pips in your
+   favor, the EA yanks the stop loss up to "1 pip behind current price."
+   This is the whole gimmick. From this point on:
+   - If price ticks up another pip → stop loss moves up another pip.
+   - If price stalls and reverses 1 pip → you get stopped out with a
+     tiny win.
+   - If price runs hard → stop loss runs along behind it, locking in
+     more and more.
+
+5. **Or fail.** If price touches the fence and then immediately reverses
+   *without* moving 1.5 pips in your favor first, the trailing never
+   activates and you eat the full 20-pip stop loss.
+
+That's it. **It's not predicting direction. It's just saying "if a
+breakout starts, ride it; if it fails, fail small."** The "90% win rate"
+comes from the fact that *most* fence-touches result in a few pips of
+follow-through (enough to activate the trail), and then the trail closes
+out with a small win even if price reverses immediately after.
+
+The filters (news, RSI, MA distance) and prop-firm caps are all just
+ways of saying *don't take the trade when the market is weird*: news
+events make spreads explode, extreme RSI means the move is exhausted,
+price too far from MA means it's overstretched.
+
+## Will it actually work? (honest take)
+
+Short answer: **it can be marginally profitable on the right broker if
+you're disciplined, but the edge is fragile and you'll fight friction
+every step of the way.** Here's the math.
+
+**The asymmetry problem.** Suppose your TP is 20 pips and SL is 20 pips.
+But the trailing stop means most "wins" actually close at +1 to +5 pips
+(when price reverses after triggering the trail). Big trending wins
+might give you the full 20. Losses are the full 20.
+
+Pencil estimate:
+- Average win: ~5 pips (mix of small early-trail closes + occasional
+  trend rides).
+- Average loss: ~20 pips.
+- Spread cost: ~0.5 pip on USDJPY/EURUSD at a good ECN broker, more
+  elsewhere. Pay this on every entry.
+
+Break-even win rate: `loss / (win + loss) = 20 / (5 + 20) = 80%`.
+
+If the backtest shows 90% on perfect tick data, your real-world rate
+will be lower because:
+- **Spread:** Already priced in above, but might be 1+ pip during
+  London/NY transitions or news.
+- **Slippage:** The stop order fills at the *next available price*, not
+  the trigger price. On a fast move, you might fill 1–2 pips worse.
+- **Broker stop level:** If your broker requires SL be 3 pips from
+  price, your TSL distance is now 3 pips, not 1. That means more wins
+  get stopped out for less profit, and the average win shrinks.
+- **Requote-prone brokers:** A broker that rejects/requotes your SL
+  modification breaks the strategy entirely.
+
+So a backtested 90% probably lives at 82–87% in reality. That's still
+above break-even — but the margin is thin.
+
+**Where it should work:** Tight-spread ECN broker (IC Markets, Pepperstone,
+Tickmill style), USDJPY/EURUSD/GBPUSD only, London + NY-overlap hours
+only, news filter on, no holiday weeks. In strong trending regimes
+(2023 USDJPY uptrend, 2024 BTC bull run) the trailing wins get fat and
+the math works comfortably.
+
+**Where it fails:**
+- **Chop / range-bound markets.** Every pivot is a fake-out. Lots of
+  small losses, the few small wins don't cover them. Strategy bleeds.
+- **News spikes.** Even with the news filter, a surprise headline can
+  blow through your SL for 50+ pips before it fills.
+- **Bad broker.** Wide spread, slow execution, stop-level minimums, or
+  weekend-gap risk on crypto wipes you out.
+- **Over-optimization.** Tweaking `BarsN` and TP/SL/TSL until backtest
+  is gorgeous → overfit to that exact period. Strategy fails forward.
+
+**Long-term viability assessment:**
+
+| Aspect | Verdict |
+|---|---|
+| Is the logic sound? | Yes — momentum continuation is a real, studied effect |
+| Does the backtest reflect reality? | Partially — overstates by 5–10% win rate |
+| Could it survive 1 year live? | Maybe, with good broker + disciplined filters |
+| Could it 10x your account? | No — scalpers don't compound that fast safely |
+| Is it propfirm-passable? | The right setup, yes — the DD caps + filter set are designed for it |
+| Is it set-and-forget? | No — needs regime monitoring and periodic re-tuning |
+
+**My recommendation:**
+
+1. **Demo forward-test 3 months minimum** at the broker you'd go live with.
+   Backtests lie about spread and execution. Demo doesn't lie about
+   spread, only about your psychology.
+2. **Track real expectancy:** `(win_rate × avg_win) − (loss_rate × avg_loss)`.
+   If it's negative after 200+ trades, walk away. If positive but small,
+   that's normal — scalpers are thin-margin.
+3. **Use the day/week DD caps aggressively.** Set them at 60–70% of the
+   prop firm's actual rule, not 100%. The caps are there to save you
+   from a chop-day blowup.
+4. **Don't run it on more than 3 pairs initially.** Each pair adds
+   correlation risk; if EUR and GBP both stop out in the same news
+   spike you double your loss.
+5. **Turn it off during major events.** US elections, FOMC days, NFP
+   days even with the filter on. The strategy is designed for "normal"
+   market microstructure.
+
+It's not a money-printer. It's a thin-edge mechanical system that
+*might* work if you remove every operational mistake. Most people fail
+on operational mistakes, not strategy mistakes.
+
+## State persistence
+
+The prop-firm panel state — initial balance, equity highs, rolling DD
+windows, profit/loss percentages, and the rollover timestamps — is
+saved to MT5 Global Variables on every bar refresh and loaded at init.
+This means:
+
+- An MT5 crash or restart **does not** reset your daily/weekly/monthly
+  DD tracking.
+- Recompiling and re-attaching the EA mid-day **does not** lose state.
+- Each `<magic, symbol>` combination has its own isolated state slot,
+  so running two instances on different pairs is safe.
+
+To force a fresh start (e.g. starting a new prop-firm challenge), set
+`InpResetState = true` on the next init; it will wipe the persisted
+state for that magic+symbol on init, then you can set it back to false
+on subsequent runs.
+
+Strategy tester runs in an isolated GlobalVariables space, so persisted
+live state isn't polluted by backtests.
 
 ## Why each filter exists
 

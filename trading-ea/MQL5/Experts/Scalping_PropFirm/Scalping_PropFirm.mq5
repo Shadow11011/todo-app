@@ -129,6 +129,7 @@ input double   InpMaxDD_Day      = 3;          // Max day DD (%) — safety marg
 input double   InpMaxDD_Week     = 7;
 input double   InpMaxDD_Month    = 7;
 input double   InpMaxDD_All      = 7;
+input bool     InpResetState     = false;      // Wipe persisted state at next init
 
 //==================================================================
 //  GLOBAL STATE
@@ -539,6 +540,89 @@ bool IsTradingAllowedByDay()
   }
 
 //==================================================================
+//  PROPFIRM STATE PERSISTENCE
+//  State survives MT5 restarts/recompiles via GlobalVariables.
+//  Key prefix scopes the variables to magic+symbol so multiple
+//  instances on the same terminal don't collide.
+//==================================================================
+string PfKey(const string field)
+  {
+   return StringFormat("PFS_%I64u_%s_%s", (long)InpMagic, _Symbol, field);
+  }
+
+void PfSetD(const string field, const double v) { GlobalVariableSet(PfKey(field), v); }
+double PfGetD(const string field, const double def_v)
+  {
+   string k = PfKey(field);
+   if(!GlobalVariableCheck(k)) return def_v;
+   return GlobalVariableGet(k);
+  }
+
+void SavePropFirmState()
+  {
+   PfSetD("bal_initial",   g_bal_initial);
+   PfSetD("bal_day",       g_bal_day);
+   PfSetD("bal_week",      g_bal_week);
+   PfSetD("bal_month",     g_bal_month);
+   PfSetD("eq_high_day",   g_eq_high_day);
+   PfSetD("eq_high_week",  g_eq_high_week);
+   PfSetD("eq_high_mo",    g_eq_high_mo);
+   PfSetD("eq_high_all",   g_eq_high_all);
+   PfSetD("dd_day_pct",    g_dd_day_pct);
+   PfSetD("dd_week_pct",   g_dd_week_pct);
+   PfSetD("dd_month_pct",  g_dd_month_pct);
+   PfSetD("dd_all_pct",    g_dd_all_pct);
+   PfSetD("pl_day_pct",    g_pl_day_pct);
+   PfSetD("pl_week_pct",   g_pl_week_pct);
+   PfSetD("pl_month_pct",  g_pl_month_pct);
+   PfSetD("pl_all_pct",    g_pl_all_pct);
+   PfSetD("next_week_roll",  (double)g_next_week_roll);
+   PfSetD("next_month_roll", (double)g_next_month_roll);
+   PfSetD("last_day_seen",   (double)g_last_day_seen);
+   PfSetD("target_hit",      g_target_hit ? 1.0 : 0.0);
+   PfSetD("dd_locked",       g_dd_locked  ? 1.0 : 0.0);
+  }
+
+//--- returns true if any persisted state was found (i.e. this is a resume)
+bool LoadPropFirmState()
+  {
+   if(!GlobalVariableCheck(PfKey("bal_initial"))) return false;
+   g_bal_initial   = PfGetD("bal_initial",   g_bal_initial);
+   g_bal_day       = PfGetD("bal_day",       g_bal_day);
+   g_bal_week      = PfGetD("bal_week",      g_bal_week);
+   g_bal_month     = PfGetD("bal_month",     g_bal_month);
+   g_eq_high_day   = PfGetD("eq_high_day",   g_eq_high_day);
+   g_eq_high_week  = PfGetD("eq_high_week",  g_eq_high_week);
+   g_eq_high_mo    = PfGetD("eq_high_mo",    g_eq_high_mo);
+   g_eq_high_all   = PfGetD("eq_high_all",   g_eq_high_all);
+   g_dd_day_pct    = PfGetD("dd_day_pct",    g_dd_day_pct);
+   g_dd_week_pct   = PfGetD("dd_week_pct",   g_dd_week_pct);
+   g_dd_month_pct  = PfGetD("dd_month_pct",  g_dd_month_pct);
+   g_dd_all_pct    = PfGetD("dd_all_pct",    g_dd_all_pct);
+   g_pl_day_pct    = PfGetD("pl_day_pct",    g_pl_day_pct);
+   g_pl_week_pct   = PfGetD("pl_week_pct",   g_pl_week_pct);
+   g_pl_month_pct  = PfGetD("pl_month_pct",  g_pl_month_pct);
+   g_pl_all_pct    = PfGetD("pl_all_pct",    g_pl_all_pct);
+   g_next_week_roll  = (datetime)PfGetD("next_week_roll",  (double)g_next_week_roll);
+   g_next_month_roll = (datetime)PfGetD("next_month_roll", (double)g_next_month_roll);
+   g_last_day_seen   = (int)PfGetD("last_day_seen", (double)g_last_day_seen);
+   g_target_hit      = PfGetD("target_hit", 0.0) > 0.5;
+   g_dd_locked       = PfGetD("dd_locked",  0.0) > 0.5;
+   return true;
+  }
+
+void ClearPropFirmState()
+  {
+   string prefix = StringFormat("PFS_%I64u_%s_", (long)InpMagic, _Symbol);
+   for(int i = GlobalVariablesTotal() - 1; i >= 0; i--)
+     {
+      string n = GlobalVariableName(i);
+      if(StringFind(n, prefix) == 0)
+         GlobalVariableDel(n);
+     }
+  }
+
+//==================================================================
 //  PROPFIRM TRACKING
 //==================================================================
 void UpdateInitialBalances()
@@ -684,7 +768,7 @@ int OnInit()
       ChartIndicatorDelete(0, 0, "");
      }
 
-   //--- initial balances
+   //--- initial balances (default state, possibly overwritten by LoadPropFirmState)
    g_bal_initial = InpInitialBalance > 0 ? InpInitialBalance : AccountInfoDouble(ACCOUNT_BALANCE);
    g_bal_day     = AccountInfoDouble(ACCOUNT_BALANCE);
    g_bal_week    = g_bal_day;
@@ -699,6 +783,18 @@ int OnInit()
    MqlDateTime now_s;
    TimeToStruct(TimeCurrent(), now_s);
    g_last_day_seen = now_s.day;
+
+   //--- persistence: wipe if requested, otherwise resume
+   if(InpResetState)
+     {
+      ClearPropFirmState();
+      Print("PropFirm state cleared by InpResetState=true");
+     }
+   else if(LoadPropFirmState())
+     {
+      PrintFormat("PropFirm state resumed: initial=%.2f eq_high_all=%.2f dd_all=%.2f%% pl_all=%.2f%%",
+                  g_bal_initial, g_eq_high_all, g_dd_all_pct, g_pl_all_pct);
+     }
 
    AssignProfileParams();
 
@@ -770,6 +866,7 @@ void RefreshPanel()
    d.dd_limit_month=InpMaxDD_Month;
    d.dd_limit_all = InpMaxDD_All;
    panel.Update(d);
+   SavePropFirmState();
   }
 
 //==================================================================
