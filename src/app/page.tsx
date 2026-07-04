@@ -411,7 +411,8 @@ export default function Home() {
   };
 
   const toggleTodo = async (id: string, completed: boolean) => {
-    const { error } = await supabase.from("todos").update({ completed: !completed }).eq("id", id);
+    if (!user) return;
+    const { error } = await supabase.from("todos").update({ completed: !completed }).eq("id", id).eq("user_id", user.id);
     if (error) return console.error(error.message);
     setTodos((prev) => prev.map((t) => (t.id === id ? { ...t, completed: !completed } : t)));
     const found = todos.find((t) => t.id === id);
@@ -419,7 +420,8 @@ export default function Home() {
   };
 
   const saveEdit = async (id: string) => {
-    const { error } = await supabase.from("todos").update({ title: editTitle, description: editDescription }).eq("id", id);
+    if (!user) return;
+    const { error } = await supabase.from("todos").update({ title: editTitle, description: editDescription }).eq("id", id).eq("user_id", user.id);
     if (error) return console.error(error.message);
     setTodos((prev) => prev.map((t) => (t.id === id ? { ...t, title: editTitle, description: editDescription } : t)));
     setEditingId(null);
@@ -431,8 +433,8 @@ export default function Home() {
   const cancelDelete = () => setTodoToDelete(null);
 
   const executeDelete = async () => {
-    if (!todoToDelete) return;
-    const { error } = await supabase.from("todos").delete().eq("id", todoToDelete.id);
+    if (!todoToDelete || !user) return;
+    const { error } = await supabase.from("todos").delete().eq("id", todoToDelete.id).eq("user_id", user.id);
     if (error) return console.error(error.message);
     setTodos((prev) => prev.filter((t) => t.id !== todoToDelete.id));
     callTodoWebhook("DELETE", { id: todoToDelete.id });
