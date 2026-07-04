@@ -3,6 +3,15 @@
 import { useEffect, useState, useRef, FormEvent } from "react";
 import { supabase } from "../lib/supabase";
 import { User } from "@supabase/supabase-js";
+import { Todo, ChatMessageDB, LocalMessage } from "../lib/types";
+import {
+  compareByCreatedAt,
+  genLocalId,
+  mapRowsToLocalAsc,
+  makeBotMessage,
+  postJson,
+} from "../lib/chat";
+import ConfirmModal from "../components/ConfirmModal";
 
 /**
  * Expects chat_messages schema:
@@ -12,26 +21,6 @@ import { User } from "@supabase/supabase-js";
  * created_at timestamptz default now()
  * sender text ('user' | 'bot')
  */
-
-type Todo = {
-  id: string;
-  title: string;
-  description: string;
-  completed: boolean;
-  user_id?: string;
-  created_at?: string;
-};
-
-type ChatMessageDB = {
-  id: string;
-  sender: "user" | "bot" | string;
-  message: string;
-  user_id: string | null;
-  created_at: string; // ISO from DB
-};
-
-// Local message that may be optimistic/pending
-type LocalMessage = ChatMessageDB & { pending?: boolean; tempId?: string };
 
 const PAGE_SIZE = 20;
 
@@ -151,8 +140,7 @@ export default function Home() {
         }
 
         const data = result.data as ChatMessageDB[] | null;
-        const rows = (data || []).map((r) => ({ ...r, pending: false })) as LocalMessage[];
-        rows.reverse();
+        const rows = mapRowsToLocalAsc(data);
         setChatMessages(rows);
         setHasMore((data?.length || 0) === PAGE_SIZE);
       } catch (err) {
@@ -186,8 +174,7 @@ export default function Home() {
       }
 
       const data = result.data as ChatMessageDB[] | null;
-      const rows = (data || []).map((r) => ({ ...r, pending: false })) as LocalMessage[];
-      rows.reverse();
+      const rows = mapRowsToLocalAsc(data);
       setChatMessages((prev) => [...rows, ...prev]);
       setHasMore((data?.length || 0) === PAGE_SIZE);
 
@@ -215,7 +202,7 @@ export default function Home() {
     const nowIso = new Date().toISOString();
     // create optimistic user message (immediate)
     const userLocal: LocalMessage = {
-      id: `local-user-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
+      id: genLocalId("local-user"),
       sender: "user",
       message: chatInput,
       user_id: user.id,
@@ -224,7 +211,7 @@ export default function Home() {
     };
 
     // create bot pending bubble (optimistic)
-    const botTempId = `temp-bot-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
+    const botTempId = genLocalId("temp-bot");
     const botPending: LocalMessage = {
       id: botTempId,
       sender: "bot",
@@ -238,7 +225,7 @@ export default function Home() {
     // Add both: user message then bot pending
     setChatMessages((prev) => {
       const next = [...prev, userLocal, botPending];
-      next.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+      next.sort(compareByCreatedAt);
       return next;
     });
 
@@ -258,24 +245,13 @@ export default function Home() {
         created_at: userLocal.created_at, // optional; server will set its own timestamp as well
       };
 
-      const res = await fetch(CHATBOT_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload),
-      });
+      const res = await postJson(CHATBOT_WEBHOOK_URL, payload);
 
       if (!res.ok) {
         // replace pending with bot error message
         setChatMessages((prev) => {
           const filtered = prev.filter((m) => m.id !== botTempId);
-          filtered.push({
-            id: `local-boterr-${Date.now()}`,
-            sender: "bot",
-            message: "Chatbot webhook error.",
-            user_id: user.id,
-            created_at: new Date().toISOString(),
-            pending: false,
-          });
+          filtered.push(makeBotMessage(user.id, "Chatbot webhook error."));
           return filtered;
         });
         scrollToBottom();
@@ -295,7 +271,7 @@ export default function Home() {
           // dedupe: do not add if botRow.id already exists
           if (withoutPending.find((m) => m.id === botRow.id)) return withoutPending;
           const next = [...withoutPending, { ...botRow, pending: false }];
-          next.sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0));
+          next.sort(compareByCreatedAt);
           return next;
         });
         scrollToBottom();
@@ -307,14 +283,7 @@ export default function Home() {
         setChatMessages((prev) => {
           return prev.map((m) =>
             m.tempId === botTempId || m.id === botTempId
-              ? {
-                  id: `local-bot-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`,
-                  sender: "bot",
-                  message: String(data.reply),
-                  user_id: user.id,
-                  created_at: data.created_at || new Date().toISOString(),
-                  pending: false,
-                }
+              ? makeBotMessage(user.id, String(data.reply), data.created_at || new Date().toISOString())
               : m
           );
         });
@@ -325,14 +294,7 @@ export default function Home() {
       // If webhook returned nothing useful, replace pending with a fallback bot message
       setChatMessages((prev) => {
         const filtered = prev.filter((m) => m.tempId !== botTempId && m.id !== botTempId);
-        filtered.push({
-          id: `local-bot-${Date.now()}`,
-          sender: "bot",
-          message: "Bot replied but no content was returned.",
-          user_id: user.id,
-          created_at: new Date().toISOString(),
-          pending: false,
-        });
+        filtered.push(makeBotMessage(user.id, "Bot replied but no content was returned."));
         return filtered;
       });
       scrollToBottom();
@@ -340,14 +302,7 @@ export default function Home() {
       console.error("chat webhook error", err);
       setChatMessages((prev) => {
         const filtered = prev.filter((m) => m.id !== botTempId);
-        filtered.push({
-          id: `local-boterr-${Date.now()}`,
-          sender: "bot",
-          message: "Error connecting to bot.",
-          user_id: user.id,
-          created_at: new Date().toISOString(),
-          pending: false,
-        });
+        filtered.push(makeBotMessage(user.id, "Error connecting to bot."));
         return filtered;
       });
       scrollToBottom();
@@ -380,11 +335,7 @@ export default function Home() {
   // --- Todo webhook helper & CRUD (kept) ---
   const callTodoWebhook = async (action: string, todo: Partial<Todo>) => {
     try {
-      await fetch(TODO_WEBHOOK_URL, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, todo, timestamp: new Date().toISOString() }),
-      });
+      await postJson(TODO_WEBHOOK_URL, { action, todo, timestamp: new Date().toISOString() });
     } catch (err) {
       console.error("Webhook error:", err);
     }
@@ -548,22 +499,14 @@ export default function Home() {
 
       {/* Delete Confirmation */}
       {todoToDelete && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-slate-800 p-6 rounded-xl shadow-xl max-w-md w-full mx-4 border border-slate-700">
-            <h3 className="text-xl font-semibold text-gray-100 mb-4">Confirm Delete</h3>
-            <p className="text-gray-300 mb-6">
-              Are you sure you want to delete &quot;{todoToDelete.title}&quot;? This action cannot be undone.
-            </p>
-            <div className="flex gap-3 justify-end">
-              <button onClick={cancelDelete} className="px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 transition">
-                Cancel
-              </button>
-              <button onClick={executeDelete} className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition">
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
+        <ConfirmModal
+          title="Confirm Delete"
+          confirmLabel="Delete"
+          onCancel={cancelDelete}
+          onConfirm={executeDelete}
+        >
+          Are you sure you want to delete &quot;{todoToDelete.title}&quot;? This action cannot be undone.
+        </ConfirmModal>
       )}
 
       {/* Chat Button & Window */}
@@ -610,7 +553,7 @@ export default function Home() {
           <div ref={chatContainerRef} className="flex-1 p-3 overflow-y-auto space-y-2">
             {chatMessages
               .slice()
-              .sort((a, b) => (a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0))
+              .sort(compareByCreatedAt)
               .map((msg) => (
                 <div
                   key={msg.id}
@@ -653,40 +596,15 @@ export default function Home() {
 
       {/* Clear chat confirmation modal */}
       {clearConfirmOpen && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-slate-800 p-6 rounded-xl shadow-xl max-w-md w-full mx-4 border border-slate-700">
-            <h3 className="text-xl font-semibold text-gray-100 mb-4">Clear chat</h3>
-            <p className="text-gray-300 mb-6">Are you sure you want to permanently delete all chat messages? This cannot be undone.</p>
-            <div className="flex gap-3 justify-end">
-              <button onClick={() => setClearConfirmOpen(false)} className="px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 transition">
-                Cancel
-              </button>
-              <button onClick={clearChat} className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition" disabled={clearing}>
-                {clearing ? "Clearing..." : "Clear chat"}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Delete Confirmation for todos */}
-      {todoToDelete && (
-        <div className="fixed inset-0 bg-black bg-opacity-50 flex items-center justify-center z-50">
-          <div className="bg-slate-800 p-6 rounded-xl shadow-xl max-w-md w-full mx-4 border border-slate-700">
-            <h3 className="text-xl font-semibold text-gray-100 mb-4">Confirm Delete</h3>
-            <p className="text-gray-300 mb-6">
-              Are you sure you want to delete &quot;{todoToDelete.title}&quot;? This action cannot be undone.
-            </p>
-            <div className="flex gap-3 justify-end">
-              <button onClick={cancelDelete} className="px-4 py-2 bg-slate-600 text-white rounded-lg hover:bg-slate-700 transition">
-                Cancel
-              </button>
-              <button onClick={executeDelete} className="px-4 py-2 bg-red-600 text-white rounded-lg hover:bg-red-700 transition">
-                Delete
-              </button>
-            </div>
-          </div>
-        </div>
+        <ConfirmModal
+          title="Clear chat"
+          confirmLabel={clearing ? "Clearing..." : "Clear chat"}
+          confirmDisabled={clearing}
+          onCancel={() => setClearConfirmOpen(false)}
+          onConfirm={clearChat}
+        >
+          Are you sure you want to permanently delete all chat messages? This cannot be undone.
+        </ConfirmModal>
       )}
 
       <style jsx>{`
